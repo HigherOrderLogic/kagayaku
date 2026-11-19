@@ -52,7 +52,7 @@ use crate::{
     },
     window_tracker::WindowStateTracker,
   },
-  common::{PopupData, ScreencastStreamChoice, ToBackendMessage, ToUiMessage},
+  common::{PopupData, PopupType, ScreencastData, ScreencastResponse, ScreencastStreamChoice, ToUiMessage},
 };
 
 mod generated {
@@ -479,20 +479,24 @@ impl ScreencastImpl for ScreencastBackend {
 
       let popup_data = PopupData {
         session_token: session_token.clone(),
-        app_id: client_app_id.map(|i| i.to_string()),
-        parent_window: window_identifier.and_then(|ty| {
-          if let WindowIdentifierType::Wayland(id) = ty {
-            Some(id)
-          } else {
-            None
-          }
-        }),
-        backend_tx: tx,
-        multiple,
-        source_type,
-        persist_mode,
-        monitors,
-        windows,
+        popup_type: PopupType::Screencast(
+          ScreencastData {
+            app_id: client_app_id.map(|i| i.to_string()),
+            backend_tx: tx,
+            multiple,
+            source_type,
+            persist_mode,
+            monitors,
+            windows,
+          },
+          window_identifier.and_then(|ty| {
+            if let WindowIdentifierType::Wayland(id) = ty {
+              Some(id)
+            } else {
+              None
+            }
+          }),
+        ),
       };
 
       if let Err(e) = self.ui_tx.send(ToUiMessage::NewPopup(popup_data)).await {
@@ -503,7 +507,7 @@ impl ScreencastImpl for ScreencastBackend {
 
       match backend_msg {
         Ok(s) => match s {
-          ToBackendMessage::Success((b, v)) => {
+          ScreencastResponse::Success((b, v)) => {
             tracing::info!(selected_sources = v.len(), "ui accepted screencast");
             let mut res = Vec::new();
             for choice in v {
@@ -531,7 +535,7 @@ impl ScreencastImpl for ScreencastBackend {
             }
             (b, res)
           }
-          ToBackendMessage::Cancel => {
+          ScreencastResponse::Cancel => {
             tracing::info!("ui cancelled screencast");
             return Err(PortalError::Cancelled("user cancelled".into()));
           }
