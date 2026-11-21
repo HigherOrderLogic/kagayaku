@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-ashpd = { version = "0.14.0", default-features = false, features = ["async-io", "backend", "screencast"] }
+ashpd = { git = "https://github.com/higherorderlogic/ashpd", rev = "cd2a83b724c61e4f380bdd4b9e63b41a37c14848", default-features = false, features = ["async-io", "backend", "screencast", "global_shortcuts"] }
 async-trait = "0.1.92"
 freedesktop-icons = "0.4.0"
 freedesktop_entry_parser = "2.0.1"

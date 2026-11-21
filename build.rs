@@ -21,6 +21,7 @@ fn proxy_defaults(interface: &str) -> Option<(&'static str, Option<&'static str>
       Some(("org.gnome.Mutter.ScreenCast", None))
     }
     "org.gnome.Shell.Introspect" => Some(("org.gnome.Shell.Introspect", Some("/org/gnome/Shell/Introspect"))),
+    "org.gnome.Shell" => Some(("org.gnome.Shell", Some("/org/gnome/Shell"))),
     _ => None,
   }
 }

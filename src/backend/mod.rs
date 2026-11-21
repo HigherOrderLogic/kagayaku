@@ -1,9 +1,9 @@
 pub mod display_tracker;
+pub mod global_shortcuts;
 pub mod window_tracker;
 
 use std::{
-  collections::HashMap,
-  future::pending,
+  collections::{BTreeMap, HashMap},
   sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
@@ -11,7 +11,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Error as AnyError};
+use anyhow::{Context, Error as AnyError, Result as AnyResult};
 use ashpd::{
   MaybeAppID, PortalError, WindowIdentifierType,
   backend::{
@@ -50,9 +50,13 @@ use crate::{
       org_gnome_mutter_screencast_session::SessionProxy,
       org_gnome_mutter_screencast_stream::{PipeWireStreamAddedStream, StreamProxy},
     },
+    global_shortcuts::GlobalShortcutsBackend,
     window_tracker::WindowStateTracker,
   },
-  common::{PopupData, PopupType, ScreencastData, ScreencastResponse, ScreencastStreamChoice, ToUiMessage},
+  common::{
+    GlobalShortcutBinding, PopupData, PopupType, ScreencastData, ScreencastResponse, ScreencastStreamChoice,
+    ToUiMessage,
+  },
 };
 
 mod generated {
@@ -71,21 +75,27 @@ impl Spawn for GlobalExecutorSpawner {
   }
 }
 
-pub async fn backend_main(tx: Sender<ToUiMessage>) -> Result<(), AnyError> {
+pub async fn backend_main(
+  tx: Sender<ToUiMessage>,
+  known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+) -> AnyResult<()> {
+  let conn = Connection::session().await?;
+  let screencast = ScreencastBackend::new(&conn, tx.clone()).await?;
+  let global_shortcuts = GlobalShortcutsBackend::new(&conn, tx.clone(), known).await?;
+
+  tracing::info!("starting backend loop");
+
   Builder::new("org.freedesktop.impl.portal.desktop.kagayaku")
     .context("failed to create builder")?
     .with_flags(
       RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE | RequestNameFlags::REPLACE_EXISTING,
     )
     .with_spawn(GlobalExecutorSpawner)
-    .screencast(ScreencastBackend::new(tx).await?)
-    .build()
+    .screencast(screencast)
+    .global_shortcuts(global_shortcuts)
+    .build_with_connection(conn)
     .await
-    .context("failed to build DBus backend")?;
-
-  tracing::info!("starting backend loop");
-
-  pending().await
+    .context("failed to build DBus backend")
 }
 
 fn mutter_cursor_mode(cursor_mode: CursorMode) -> u32 {
@@ -264,6 +274,7 @@ pub enum ScreencastStream {
   },
 }
 
+// TODO: rename to `SessionState` in separate screencast module
 struct ScreencastSession {
   multiple: bool,
   cursor_mode: CursorMode,
@@ -299,16 +310,15 @@ pub struct ScreencastBackend {
 }
 
 impl ScreencastBackend {
-  pub async fn new(ui_tx: Sender<ToUiMessage>) -> Result<Self, AnyError> {
-    let connection = Connection::session().await?;
-    let display_state_tracker = Mutex::new(DisplayStateTracker::new(&connection).await?).into();
-    let window_state_tracker = Mutex::new(WindowStateTracker::new(&connection).await?).into();
+  pub async fn new(conn: &Connection, ui_tx: Sender<ToUiMessage>) -> Result<Self, AnyError> {
+    let display_state_tracker = Mutex::new(DisplayStateTracker::new(conn).await?).into();
+    let window_state_tracker = Mutex::new(WindowStateTracker::new(conn).await?).into();
     let sessions = Mutex::new(HashMap::new()).into();
-    let mutter_screencast_proxy = ScreenCastProxy::new(&connection).await?;
+    let mutter_screencast_proxy = ScreenCastProxy::new(conn).await?;
 
     Ok(Self {
       ui_tx,
-      connection,
+      connection: conn.clone(),
       display_state_tracker,
       window_state_tracker,
       sessions,
@@ -506,7 +516,7 @@ impl ScreencastImpl for ScreencastBackend {
       let backend_msg = rx.recv().await;
 
       match backend_msg {
-        Ok(s) => match s {
+        Ok(r) => match r {
           ScreencastResponse::Success((b, v)) => {
             tracing::info!(selected_sources = v.len(), "ui accepted screencast");
             let mut res = Vec::new();
