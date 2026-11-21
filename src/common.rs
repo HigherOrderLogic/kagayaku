@@ -19,8 +19,21 @@ pub enum ScreencastStreamChoice {
 }
 
 #[derive(Clone)]
+pub struct GlobalShortcutBinding {
+  pub id: String,
+  pub description: String,
+  pub trigger: Option<String>,
+}
+
+#[derive(Clone)]
 pub enum ScreencastResponse {
   Success((bool, Vec<ScreencastStreamChoice>)),
+  Cancel,
+}
+
+#[derive(Clone)]
+pub enum GlobalShortcutsResponse {
+  Bind(Vec<GlobalShortcutBinding>),
   Cancel,
 }
 
@@ -38,6 +51,7 @@ pub struct PopupData {
 
 pub enum PopupType {
   Screencast(ScreencastData, Option<String>),
+  GlobalShortcuts(GlobalShortcutsData, Option<String>),
 }
 
 pub struct ScreencastData {
@@ -48,4 +62,10 @@ pub struct ScreencastData {
   pub persist_mode: PersistMode,
   pub monitors: HashMap<String, Monitor>,
   pub windows: HashMap<u64, Window>,
+}
+
+pub struct GlobalShortcutsData {
+  pub app_id: Option<String>,
+  pub backend_tx: Sender<GlobalShortcutsResponse>,
+  pub shortcuts: Vec<GlobalShortcutBinding>,
 }

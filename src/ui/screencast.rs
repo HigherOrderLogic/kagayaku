@@ -34,6 +34,7 @@ use iced::{
 };
 use iced_palace::widget::ellipsized_text;
 use smol::{
+  channel::Sender,
   fs::{OpenOptions, metadata},
   lock::RwLock,
   unblock,
@@ -180,6 +181,7 @@ impl From<Window> for WindowChoice {
 
 pub struct Screencast {
   app_id: Option<String>,
+  backend_tx: Sender<ScreencastResponse>,
   multiple: bool,
   source_type: SourceType,
   persist_mode: PersistMode,
@@ -205,7 +207,7 @@ impl Screencast {
   pub fn new(data: ScreencastData) -> Self {
     let ScreencastData {
       app_id,
-      backend_tx: _,
+      backend_tx,
       multiple,
       source_type,
       persist_mode,
@@ -216,6 +218,7 @@ impl Screencast {
 
     Self {
       app_id,
+      backend_tx,
       multiple,
       source_type,
       persist_mode,
@@ -223,6 +226,16 @@ impl Screencast {
       windows,
       state: State::default(),
     }
+  }
+
+  pub fn send(&self, response: ScreencastResponse) {
+    if let Err(e) = self.backend_tx.try_send(response) {
+      tracing::warn!("failed to send message to backend: {}", e);
+    }
+  }
+
+  pub fn cancel(&self) {
+    self.send(ScreencastResponse::Cancel);
   }
 
   pub fn update(&mut self, message: Message) -> Task<Message> {
