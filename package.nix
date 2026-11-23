@@ -30,6 +30,7 @@ in {
   };
 
   dontCargoInstall = true;
+  cargoBuildFlags = ["--bins"];
 
   nativeBuildInputs = [makeBinaryWrapper];
 
