@@ -21,7 +21,7 @@ use ashpd::{
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use smol::{
-  channel::{Sender, unbounded},
+  channel::{Receiver, Sender, unbounded},
   lock::Mutex,
   spawn,
 };
@@ -73,6 +73,7 @@ pub struct GlobalShortcutsBackend {
   known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
   actions: Arc<Mutex<HashMap<u32, (HandleToken, String)>>>,
   emitter: Option<Arc<dyn GlobalShortcutsSignalEmitter>>,
+  rebind_rx: Option<Receiver<String>>,
 }
 
 async fn activated_listener(
@@ -124,6 +125,7 @@ impl GlobalShortcutsBackend {
     conn: &Connection,
     ui_tx: Sender<ToUiMessage>,
     known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+    rebind_rx: Receiver<String>,
   ) -> AnyResult<Self> {
     Ok(Self {
       ui_tx,
@@ -132,6 +134,7 @@ impl GlobalShortcutsBackend {
       known,
       actions: Mutex::new(HashMap::new()).into(),
       emitter: None,
+      rebind_rx: Some(rebind_rx),
     })
   }
 }
@@ -310,95 +313,25 @@ impl GlobalShortcutsImpl for GlobalShortcutsBackend {
       }
     };
 
-    let applied = bindings.clone();
-    let mut entries: Vec<_> = bindings
-      .into_iter()
-      .map(|binding| ShortcutEntry {
-        description: binding.description,
-        id: binding.id,
-        triggers: binding.trigger.into_iter().collect(),
-        action_ids: Vec::new(),
-      })
-      .collect();
+    let result = apply_bindings(
+      &self.shell,
+      &self.sessions,
+      &self.actions,
+      &self.known,
+      self.emitter.as_deref(),
+      &session_token,
+      app_id,
+      bindings,
+    )
+    .await;
 
-    let old_action_ids = {
-      let mut sessions = self.sessions.lock().await;
-      let session = sessions
-        .get_mut(&session_token)
-        .ok_or_else(|| PortalError::InvalidArgument("unknown session token".into()))?;
-      let action_ids = session
-        .shortcuts
-        .iter()
-        .flat_map(|e| e.action_ids.iter().copied())
-        .collect();
-      session.shortcuts.clear();
-      action_ids
-    };
-
-    ungrab(&self.shell, &self.actions, &old_action_ids).await;
-
-    let mut accelerators = Vec::new();
-    for entry in entries.iter() {
-      for trigger in entry.triggers.iter() {
-        accelerators.push((trigger.as_str(), 1, 1 << 7));
-      }
-    }
-    let refs: Vec<_> = accelerators.iter().collect();
-    let action_ids = match self.shell.grab_accelerators(&refs).await {
-      Ok(a) => a,
-      Err(e) => {
-        if let Some(s) = self.sessions.lock().await.get_mut(&session_token) {
-          s.bound = false;
-        }
-        return Err(e.into());
-      }
-    };
-
+    if result.is_err()
+      && let Some(s) = self.sessions.lock().await.get_mut(&session_token)
     {
-      let mut actions = self.actions.lock().await;
-      let mut action_ids = action_ids.iter().copied();
-      for entry in entries.iter_mut() {
-        for _ in 0..entry.triggers.len() {
-          let Some(action) = action_ids.next() else { break };
-          entry.action_ids.push(action);
-          actions.insert(action, (session_token.clone(), entry.id.clone()));
-        }
-      }
+      s.bound = false;
     }
 
-    let shortcuts: Vec<_> = entries.iter().cloned().map(Into::into).collect();
-    let stored = {
-      let mut sessions = self.sessions.lock().await;
-      if let Some(s) = sessions.get_mut(&session_token) {
-        s.shortcuts = entries;
-        true
-      } else {
-        false
-      }
-    };
-
-    if !stored {
-      tracing::warn!(
-        "session {} closed while binding shortcuts, releasing grabs",
-        session_token
-      );
-      ungrab(&self.shell, &self.actions, &action_ids).await;
-      return Err(PortalError::InvalidArgument("unknown session token".into()));
-    }
-
-    if let Some(id) = app_id {
-      self.known.lock().await.insert(id, applied);
-    }
-
-    if let Some(em) = self.emitter.as_ref()
-      && let Err(e) = em
-        .emit_shortcuts_changed(session_token.clone(), shortcuts.clone())
-        .await
-    {
-      tracing::warn!("failed to emit ShortcutsChanged: {}", e);
-    }
-
-    Ok(BindShortcuts::new(shortcuts))
+    result.map(BindShortcuts::new)
   }
 
   async fn list_shortcuts(&self, _: HandleToken, session_token: HandleToken) -> Result<ListShortcuts, PortalError> {
@@ -417,14 +350,67 @@ impl GlobalShortcutsImpl for GlobalShortcutsBackend {
 
   async fn configure_shortcuts(
     &self,
-    _: HandleToken,
+    session_token: HandleToken,
     _: Option<WindowIdentifierType>,
     _: ConfigureShortcutsOptions,
   ) -> Result<(), PortalError> {
-    Err(PortalError::Failed("configure shortcuts is not supported".into()))
+    if !self
+      .sessions
+      .lock()
+      .await
+      .get(&session_token)
+      .map(|s| s.bound)
+      .ok_or_else(|| PortalError::InvalidArgument("session not found".into()))?
+    {
+      return Err(PortalError::InvalidArgument("session not bound".into()));
+    }
+
+    if let Err(e) = self.ui_tx.send(ToUiMessage::OpenSettings).await {
+      tracing::warn!("failed to send UI message: {}", e);
+      return Err(PortalError::Failed(format!("cannot start UI: {}", e)));
+    }
+
+    Ok(())
   }
 
   fn set_signal_emitter(&mut self, signal_emitter: Arc<dyn GlobalShortcutsSignalEmitter>) {
+    if let Some(rx) = self.rebind_rx.take() {
+      let shell = self.shell.clone();
+      let sessions = self.sessions.clone();
+      let actions = self.actions.clone();
+      let known = self.known.clone();
+      let emitter = signal_emitter.clone();
+      spawn(async move {
+        while let Ok(app_id) = rx.recv().await {
+          let bindings = known.lock().await.get(&app_id).cloned().unwrap_or_default();
+          let sessions_ = sessions.lock().await;
+          let tokens: Vec<_> = sessions_
+            .iter()
+            .filter(|(_, s)| s.app_id.as_deref().is_some_and(|s| s == app_id.as_str()))
+            .map(|(t, _)| t.clone())
+            .collect();
+
+          for token in tokens {
+            if let Err(e) = apply_bindings(
+              &shell,
+              &sessions,
+              &actions,
+              &known,
+              Some(emitter.as_ref()),
+              &token,
+              Some(app_id.clone()),
+              bindings.clone(),
+            )
+            .await
+            {
+              tracing::warn!("failed to rebind shortcuts for {}: {}", app_id, e);
+            }
+          }
+        }
+      })
+      .detach();
+    }
+
     let shell = self.shell.clone();
     let actions = self.actions.clone();
     let emitter = signal_emitter.clone();
@@ -451,9 +437,101 @@ impl GlobalShortcutsImpl for GlobalShortcutsBackend {
   }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn apply_bindings(
+  shell: &ShellProxy<'static>,
+  sessions: &Mutex<HashMap<HandleToken, SessionState>>,
+  actions: &Mutex<HashMap<u32, (HandleToken, String)>>,
+  known: &Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>,
+  emitter: Option<&dyn GlobalShortcutsSignalEmitter>,
+  session_token: &HandleToken,
+  app_id: Option<String>,
+  bindings: Vec<GlobalShortcutBinding>,
+) -> Result<Vec<Shortcut>, PortalError> {
+  let applied = bindings.clone();
+  let mut entries: Vec<_> = bindings
+    .into_iter()
+    .map(|binding| ShortcutEntry {
+      description: binding.description,
+      id: binding.id,
+      triggers: binding.trigger.into_iter().collect(),
+      action_ids: Vec::new(),
+    })
+    .collect();
+
+  let old_action_ids = {
+    let mut sessions = sessions.lock().await;
+    let session = sessions
+      .get_mut(session_token)
+      .ok_or_else(|| PortalError::InvalidArgument("unknown session token".into()))?;
+    let action_ids = session
+      .shortcuts
+      .iter()
+      .flat_map(|e| e.action_ids.iter().copied())
+      .collect();
+    session.shortcuts.clear();
+    action_ids
+  };
+
+  ungrab(shell, actions, &old_action_ids).await;
+
+  let accelerators: Vec<_> = entries
+    .iter()
+    .flat_map(|e| e.triggers.iter().map(|t| (t.as_str(), 1, 1 << 7)))
+    .collect();
+  let refs: Vec<_> = accelerators.iter().collect();
+  let action_ids = shell.grab_accelerators(&refs).await?;
+
+  {
+    let mut actions = actions.lock().await;
+    let mut action_ids = action_ids.iter().copied();
+    for entry in &mut entries {
+      for _ in 0..entry.triggers.len() {
+        let Some(action) = action_ids.next() else { break };
+        entry.action_ids.push(action);
+        actions.insert(action, (session_token.clone(), entry.id.clone()));
+      }
+    }
+  }
+
+  let shortcuts: Vec<_> = entries.iter().cloned().map(Into::into).collect();
+  let stored = {
+    let mut sessions = sessions.lock().await;
+    if let Some(s) = sessions.get_mut(session_token) {
+      s.shortcuts = entries;
+      true
+    } else {
+      false
+    }
+  };
+
+  if !stored {
+    tracing::warn!(
+      "session {} closed while binding shortcuts, releasing grabs",
+      session_token
+    );
+    ungrab(shell, actions, &action_ids).await;
+    return Err(PortalError::InvalidArgument("unknown session token".into()));
+  }
+
+  if let Some(id) = app_id {
+    known.lock().await.insert(id, applied);
+  }
+
+  if let Some(em) = emitter
+    && let Err(e) = em
+      .emit_shortcuts_changed(session_token.clone(), shortcuts.clone())
+      .await
+  {
+    tracing::warn!("failed to emit ShortcutsChanged: {}", e);
+  }
+
+  Ok(shortcuts)
+}
+
 async fn ungrab(
   shell: &ShellProxy<'static>,
-  actions: &Arc<Mutex<HashMap<u32, (HandleToken, String)>>>,
+  actions: &Mutex<HashMap<u32, (HandleToken, String)>>,
   action_ids: &Vec<u32>,
 ) {
   if action_ids.is_empty() {

@@ -4,6 +4,8 @@ pub mod window_tracker;
 
 use std::{
   collections::{BTreeMap, HashMap},
+  fs::exists,
+  io::ErrorKind as IoErrorKind,
   sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
@@ -28,13 +30,16 @@ use ashpd::{
   },
 };
 use futures_util::{
-  StreamExt,
+  AsyncBufReadExt, AsyncReadExt, StreamExt,
+  io::BufReader,
   task::{FutureObj, Spawn, SpawnError},
 };
 use smol::{
-  channel::{Sender, unbounded},
+  channel::{Receiver, Sender, unbounded},
+  fs::{create_dir, remove_file},
   lock::Mutex,
-  spawn,
+  net::unix::{UnixListener, UnixStream},
+  spawn, unblock,
 };
 use tracing::instrument;
 use zbus::{
@@ -54,8 +59,8 @@ use crate::{
     window_tracker::WindowStateTracker,
   },
   common::{
-    GlobalShortcutBinding, PopupData, PopupType, ScreencastData, ScreencastResponse, ScreencastStreamChoice,
-    ToUiMessage,
+    GlobalShortcutBinding, IpcMessage, PopupData, PopupType, ScreencastData, ScreencastResponse,
+    ScreencastStreamChoice, ToUiMessage, ipc_socket_path,
   },
 };
 
@@ -75,15 +80,57 @@ impl Spawn for GlobalExecutorSpawner {
   }
 }
 
+async fn handle_client(stream: UnixStream, tx: Sender<ToUiMessage>) -> AnyResult<()> {
+  let (r, _) = stream.split();
+  let mut reader = BufReader::new(r);
+
+  loop {
+    let mut buf = Vec::new();
+
+    match reader.read_until(b'\0', &mut buf).await {
+      Ok(n) => {
+        if n == 0 {
+          break;
+        }
+      }
+      Err(e) => {
+        if matches!(e.kind(), IoErrorKind::BrokenPipe) {
+          break;
+        } else {
+          return Err(e).context("failed to read message from client");
+        }
+      }
+    }
+
+    buf.pop();
+
+    if let Err(e) = serde_json::from_slice::<IpcMessage>(&buf) {
+      return Err(e).context("failed to deserialize message from client");
+    } else {
+      let _ = tx.try_send(ToUiMessage::OpenSettings);
+    }
+  }
+
+  Ok(())
+}
+
 pub async fn backend_main(
   tx: Sender<ToUiMessage>,
   known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+  rebind_rx: Receiver<String>,
 ) -> AnyResult<()> {
   let conn = Connection::session().await?;
   let screencast = ScreencastBackend::new(&conn, tx.clone()).await?;
-  let global_shortcuts = GlobalShortcutsBackend::new(&conn, tx.clone(), known).await?;
+  let global_shortcuts = GlobalShortcutsBackend::new(&conn, tx.clone(), known, rebind_rx).await?;
 
   tracing::info!("starting backend loop");
+
+  spawn(async move {
+    if let Err(e) = ipc_server(tx).await {
+      tracing::error!("ipc server stopped: {}", e);
+    }
+  })
+  .detach();
 
   Builder::new("org.freedesktop.impl.portal.desktop.kagayaku")
     .context("failed to create builder")?
@@ -96,6 +143,48 @@ pub async fn backend_main(
     .build_with_connection(conn)
     .await
     .context("failed to build DBus backend")
+}
+
+async fn ipc_server(tx: Sender<ToUiMessage>) -> AnyResult<()> {
+  let socket_path = ipc_socket_path();
+  let socket_path_clone = socket_path.to_path_buf();
+
+  tracing::info!("starting ipc server at {:?}", socket_path);
+
+  if let Some(dir) = socket_path.parent()
+    && let Err(e) = create_dir(dir).await
+    && !matches!(e.kind(), IoErrorKind::AlreadyExists)
+  {
+    return Err(e).context("failed to create ipc socket directory");
+  }
+
+  if unblock(|| exists(socket_path_clone).is_ok_and(|e| e)).await
+    && let Err(e) = remove_file(&socket_path).await
+  {
+    tracing::warn!("failed to remove pre-existing socket file at {:?}: {}", socket_path, e);
+  }
+
+  let socket = UnixListener::bind(socket_path)?;
+
+  loop {
+    let (stream, addr) = match socket.accept().await {
+      Ok((s, a)) => (s, a),
+      Err(e) => {
+        tracing::warn!("error accepting new stream: {}", e);
+        continue;
+      }
+    };
+
+    tracing::info!("accepted new connection at {:?}", addr);
+
+    let tx_clone = tx.clone();
+    spawn(async move {
+      if let Err(e) = handle_client(stream, tx_clone).await {
+        tracing::warn!("error while handling client at {:?}: {}", addr, e);
+      }
+    })
+    .detach();
+  }
 }
 
 fn mutter_cursor_mode(cursor_mode: CursorMode) -> u32 {
