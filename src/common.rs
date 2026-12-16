@@ -1,7 +1,13 @@
-use std::collections::HashMap;
+use std::{
+  collections::HashMap,
+  env::{temp_dir, var_os},
+  path::PathBuf,
+};
 
 use ashpd::desktop::{HandleToken, PersistMode, screencast::SourceType};
+use serde::{Deserialize, Serialize};
 use smol::channel::Sender;
+use xdg::BaseDirectories;
 
 use crate::backend::{display_tracker::Monitor, window_tracker::Window};
 
@@ -42,6 +48,7 @@ pub enum ToUiMessage {
   // TODO: rename to `SessionClosed`
   CloseSession(HandleToken),
   RequestClosed(HandleToken),
+  OpenSettings,
 }
 
 pub struct PopupData {
@@ -68,4 +75,21 @@ pub struct GlobalShortcutsData {
   pub app_id: Option<String>,
   pub backend_tx: Sender<GlobalShortcutsResponse>,
   pub shortcuts: Vec<GlobalShortcutBinding>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct IpcMessage {}
+
+pub fn ipc_socket_path() -> PathBuf {
+  if let Some(p) = var_os(format!("{}_SOCKET_PATH", env!("CARGO_PKG_NAME"))) {
+    p.into()
+  } else {
+    let mut socket_path = BaseDirectories::new()
+      .get_runtime_directory()
+      .map_or_else(|_| temp_dir(), |p| p.to_path_buf());
+    socket_path.push(env!("CARGO_PKG_NAME"));
+    socket_path.push("daemon.sock");
+
+    socket_path
+  }
 }

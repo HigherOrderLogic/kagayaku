@@ -1,9 +1,11 @@
+mod accelerator;
 mod global_shortcuts;
 mod screencast;
+mod settings;
 mod wayland;
 
 use std::{
-  collections::{HashMap, VecDeque},
+  collections::{BTreeMap, HashMap, VecDeque},
   sync::Arc,
   thread::Builder as ThreadBuilder,
 };
@@ -11,10 +13,10 @@ use std::{
 use ashpd::desktop::HandleToken;
 use futures_util::SinkExt;
 use iced::{
-  Element, Settings, Size, Subscription, Task, daemon, exit, keyboard, stream,
+  Element, Settings as IcedSettings, Size, Subscription, Task, daemon, exit, keyboard, stream,
   wgpu::rwh::{RawDisplayHandle, RawWindowHandle},
   widget::space,
-  window::{self, Level, close_requests, settings::PlatformSpecific},
+  window::{self, Level, UserAttention, close_requests, request_user_attention, settings::PlatformSpecific},
 };
 use sctk::reexports::{
   calloop::channel::{Sender as CalloopSender, channel as calloop_channel},
@@ -25,16 +27,17 @@ use sctk::reexports::{
   },
 };
 use smol::{
-  channel::{Receiver, unbounded},
-  lock::RwLock,
+  channel::{Receiver, Sender, unbounded},
+  lock::{Mutex, RwLock},
 };
 use tracing::instrument;
 
 use crate::{
-  common::{GlobalShortcutsData, PopupData, PopupType, ScreencastData, ToUiMessage},
+  common::{GlobalShortcutBinding, GlobalShortcutsData, PopupData, PopupType, ScreencastData, ToUiMessage},
   ui::{
     global_shortcuts::{GlobalShortcuts as GlobalShortcutsContent, Message as GlobalShortcutsMessage},
     screencast::{Icon, Message as ScreencastMessage, Screencast, icon_tasks},
+    settings::{Message as SettingsMessage, Settings},
     wayland::{ToWaylandMessage, run_wayland_loop},
   },
 };
@@ -53,10 +56,12 @@ pub enum PopupMessage {
 
 enum Message {
   PopupReceived(Option<PopupData>),
-  PopupCloseRequested(window::Id),
+  WindowCloseRequested(window::Id),
   PopupSessionClosed(HandleToken),
   PopupRequestClosed(HandleToken),
   Popup(PopupMessage),
+  Settings(SettingsMessage),
+  SettingsRequested,
   WaylandReady(Connection, WlSurface, Option<String>, window::Id),
   Wayland(WaylandMessage),
   Exit,
@@ -86,6 +91,9 @@ struct ActivePopup {
 }
 
 struct Daemon {
+  settings: Option<Settings>,
+  known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+  rebind_tx: Sender<String>,
   active_popup: Option<ActivePopup>,
   queued_popups: VecDeque<PopupData>,
   icons_cache: Arc<RwLock<HashMap<String, Option<Icon>>>>,
@@ -219,7 +227,12 @@ impl Daemon {
         tracing::info!("ui request channel closed; exiting ui loop");
         exit()
       }
-      Message::PopupCloseRequested(window_id) => {
+      Message::WindowCloseRequested(window_id) => {
+        if self.settings.as_ref().is_some_and(|s| s.window_id() == window_id) {
+          self.settings = None;
+          return window::close(window_id);
+        }
+
         let Some(active_popup) = self.active_popup.as_ref() else {
           return Task::none();
         };
@@ -280,6 +293,34 @@ impl Daemon {
           Task::none()
         }
       }
+      Message::Settings(message) => {
+        if let Some(settings) = self.settings.as_mut() {
+          settings.update(message).map(Message::Settings)
+        } else {
+          Task::none()
+        }
+      }
+      Message::SettingsRequested => {
+        if let Some(s) = self.settings.as_ref() {
+          tracing::info!("focusing pre-existing settings window");
+          return request_user_attention(s.window_id(), UserAttention::Informational.into());
+        }
+
+        tracing::info!("opening settings window");
+
+        let (window_id, open_task) = window::open(window::Settings {
+          platform_specific: PlatformSpecific {
+            application_id: format!("{}.settings", APP_ID),
+            ..Default::default()
+          },
+          exit_on_close_request: false,
+          ..Default::default()
+        });
+
+        self.settings = Settings::new(window_id, self.known.clone(), self.rebind_tx.clone()).into();
+
+        open_task.discard()
+      }
       Message::WaylandReady(conn, surface, parent, wid) => {
         if let Some(p) = self.active_popup.as_mut()
           && p.window_id == wid
@@ -330,6 +371,10 @@ impl Daemon {
   }
 
   fn view(&self, id: window::Id) -> Element<'_, Message> {
+    if let Some(s) = self.settings.as_ref().filter(|s| s.window_id() == id) {
+      return s.view().map(Message::Settings);
+    }
+
     let Some(active_popup) = self.active_popup.as_ref().filter(|a| a.window_id == id) else {
       return space().into();
     };
@@ -343,11 +388,15 @@ impl Daemon {
   }
 
   fn subscription(&self) -> Subscription<Message> {
+    let close = close_requests().map(Message::WindowCloseRequested);
     let Some(active_popup) = self.active_popup.as_ref() else {
-      return Subscription::none();
+      let keyboard = self
+        .settings
+        .as_ref()
+        .filter(|s| s.is_capturing())
+        .map(|_| keyboard::listen().map(|e| Message::Settings(SettingsMessage::Keyboard(e))));
+      return Subscription::batch([Some(close), keyboard].into_iter().flatten());
     };
-
-    let close = close_requests().map(Message::PopupCloseRequested);
 
     match &active_popup.content {
       ActivePopupContent::Screencast(_) => close,
@@ -385,13 +434,22 @@ fn wayland_ready(open_task: Task<window::Id>, parent: Option<String>) -> Task<Me
   })
 }
 
-pub fn ui_main(ui_rx: Receiver<ToUiMessage>) -> iced::Result {
+pub fn ui_main(
+  ui_rx: Receiver<ToUiMessage>,
+  known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+  rebind_tx: Sender<String>,
+) -> iced::Result {
   tracing::info!("starting UI loop");
   daemon(
     move || {
       let ui_rx_clone = ui_rx.clone();
+      let known = known.clone();
+      let rebind_tx = rebind_tx.clone();
       (
         Daemon {
+          settings: None,
+          known,
+          rebind_tx,
           active_popup: None,
           queued_popups: VecDeque::new(),
           icons_cache: RwLock::new(HashMap::new()).into(),
@@ -399,15 +457,12 @@ pub fn ui_main(ui_rx: Receiver<ToUiMessage>) -> iced::Result {
         Task::stream(stream::channel(10, async move |mut out| {
           loop {
             match ui_rx_clone.recv().await {
-              Ok(ToUiMessage::NewPopup(d)) => {
-                out.send(Message::PopupReceived(Some(d))).await.unwrap();
-              }
-              Ok(ToUiMessage::CloseSession(t)) => {
-                out.send(Message::PopupSessionClosed(t)).await.unwrap();
-              }
-              Ok(ToUiMessage::RequestClosed(t)) => {
-                out.send(Message::PopupRequestClosed(t)).await.unwrap();
-              }
+              Ok(m) => match m {
+                ToUiMessage::NewPopup(d) => out.send(Message::PopupReceived(Some(d))).await.unwrap(),
+                ToUiMessage::CloseSession(t) => out.send(Message::PopupSessionClosed(t)).await.unwrap(),
+                ToUiMessage::RequestClosed(t) => out.send(Message::PopupRequestClosed(t)).await.unwrap(),
+                ToUiMessage::OpenSettings => out.send(Message::SettingsRequested).await.unwrap(),
+              },
               Err(e) => {
                 tracing::info!("channel from backend closed: {}", e);
                 out.send(Message::Exit).await.unwrap();
@@ -421,11 +476,15 @@ pub fn ui_main(ui_rx: Receiver<ToUiMessage>) -> iced::Result {
     Daemon::update,
     Daemon::view,
   )
-  .settings(Settings {
+  .settings(IcedSettings {
     id: Some(APP_ID.into()),
     ..Default::default()
   })
-  .title(|daemon: &Daemon, _| {
+  .title(|daemon: &Daemon, id| {
+    if daemon.settings.as_ref().is_some_and(|s| s.window_id() == id) {
+      return "Kagayaku Settings".into();
+    }
+
     let Some(active_popup) = daemon.active_popup.as_ref() else {
       return "Kagayaku".into();
     };

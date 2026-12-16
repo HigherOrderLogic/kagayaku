@@ -1,11 +1,13 @@
 use iced::{
-  Element, Length, Task,
-  keyboard::{self, Key, key::Named},
+  Element, Length, Task, keyboard,
   widget::{button, column, row, scrollable, space, text},
 };
 use smol::channel::Sender;
 
-use crate::common::{GlobalShortcutBinding, GlobalShortcutsData, GlobalShortcutsResponse};
+use crate::{
+  common::{GlobalShortcutBinding, GlobalShortcutsData, GlobalShortcutsResponse},
+  ui::accelerator::{Capture, capture},
+};
 
 #[derive(Clone)]
 pub enum Message {
@@ -77,54 +79,14 @@ impl GlobalShortcuts {
         Task::none()
       }
       Message::Keyboard(event) => {
-        if let Some(idx) = self.capturing
-          && let keyboard::Event::KeyPressed {
-            key, modifiers, repeat, ..
-          } = event
-          && !repeat
-          && !matches!(
-            key,
-            keyboard::Key::Named(
-              Named::Alt
-                | Named::AltGraph
-                | Named::CapsLock
-                | Named::Control
-                | Named::Fn
-                | Named::FnLock
-                | Named::NumLock
-                | Named::ScrollLock
-                | Named::Shift
-                | Named::Symbol
-                | Named::SymbolLock
-                | Named::Meta
-                | Named::Hyper
-                | Named::Super
-            )
-          )
-        {
-          if key == Key::Named(Named::Escape) {
-            self.capturing = None;
-          } else {
-            if let Some(k) = key_name(&key).as_ref()
-              && let Some(e) = self.shortcuts.get_mut(idx)
-            {
-              let mut accelerator = String::new();
-
-              if modifiers.contains(keyboard::Modifiers::CTRL) {
-                accelerator.push_str("<ctrl>");
+        if let Some(idx) = self.capturing {
+          match capture(&event) {
+            Capture::Ignored => {}
+            Capture::Cancelled => self.capturing = None,
+            Capture::Accelerator(accelerator) => {
+              if let Some(e) = self.shortcuts.get_mut(idx) {
+                e.trigger = Some(accelerator);
               }
-              if modifiers.contains(keyboard::Modifiers::SHIFT) {
-                accelerator.push_str("<shift>");
-              }
-              if modifiers.contains(keyboard::Modifiers::ALT) {
-                accelerator.push_str("<alt>");
-              }
-              if modifiers.contains(keyboard::Modifiers::LOGO) {
-                accelerator.push_str("<super>");
-              }
-
-              accelerator.push_str(k);
-              e.trigger = Some(accelerator);
               self.capturing = None;
             }
           }
@@ -186,43 +148,5 @@ impl GlobalShortcuts {
       .spacing(8)
       .padding(8)
       .into()
-  }
-}
-
-fn key_name(key: &Key) -> Option<String> {
-  match key {
-    Key::Character(c) => Some(c.to_string()),
-    Key::Named(n) => {
-      let name = match n {
-        Named::Enter => "Return".into(),
-        Named::Space => "space".into(),
-        Named::Escape => "Escape".into(),
-        Named::Tab => "Tab".into(),
-        Named::Backspace => "BackSpace".into(),
-        Named::Delete => "Delete".into(),
-        Named::Insert => "Insert".into(),
-        Named::Home => "Home".into(),
-        Named::End => "End".into(),
-        Named::PageUp => "Page_Up".into(),
-        Named::PageDown => "Page_Down".into(),
-        Named::ArrowLeft => "Left".into(),
-        Named::ArrowRight => "Right".into(),
-        Named::ArrowUp => "Up".into(),
-        Named::ArrowDown => "Down".into(),
-        other => {
-          let name = format!("{:?}", other);
-          if name
-            .strip_prefix('F')
-            .is_some_and(|d| !d.is_empty() && d.parse::<u32>().is_ok())
-          {
-            name
-          } else {
-            return None;
-          }
-        }
-      };
-      Some(name)
-    }
-    Key::Unidentified => None,
   }
 }
