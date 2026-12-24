@@ -1,12 +1,15 @@
 use std::{
-  collections::HashMap,
+  collections::{BTreeMap, HashMap},
   env::{temp_dir, var_os},
+  fs::File,
+  io,
   path::PathBuf,
 };
 
 use ashpd::desktop::{HandleToken, PersistMode, screencast::SourceType};
 use serde::{Deserialize, Serialize};
-use smol::channel::Sender;
+use serde_json::{from_reader, to_vec};
+use smol::{channel::Sender, fs, lock::Mutex};
 use xdg::BaseDirectories;
 
 use crate::backend::{display_tracker::Monitor, window_tracker::Window};
@@ -24,7 +27,7 @@ pub enum ScreencastStreamChoice {
   },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GlobalShortcutBinding {
   pub id: String,
   pub description: String,
@@ -91,5 +94,89 @@ pub fn ipc_socket_path() -> PathBuf {
     socket_path.push("daemon.sock");
 
     socket_path
+  }
+}
+
+pub fn global_shortcuts_save_path() -> PathBuf {
+  let mut file_path = BaseDirectories::new().get_data_home().unwrap_or_else(temp_dir);
+  file_path.push(env!("CARGO_PKG_NAME"));
+  file_path.push("global-shortcuts.json");
+
+  file_path
+}
+
+pub struct ShortcutStore {
+  path: PathBuf,
+  known: Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>,
+}
+
+impl ShortcutStore {
+  pub fn load() -> Self {
+    let path = global_shortcuts_save_path();
+    let known = match File::open(&path) {
+      Ok(f) => from_reader(&f)
+        .inspect_err(|e| tracing::warn!("failed to parse {}: {}", path.display(), e))
+        .unwrap_or_default(),
+      Err(e) => {
+        if !matches!(e.kind(), io::ErrorKind::NotFound) {
+          tracing::warn!("failed to read {}: {}", path.display(), e);
+        }
+        BTreeMap::new()
+      }
+    }
+    .into();
+    Self { path, known }
+  }
+
+  pub async fn get(&self, app_id: &str) -> Vec<GlobalShortcutBinding> {
+    self.known.lock().await.get(app_id).cloned().unwrap_or_default()
+  }
+
+  pub async fn set(&self, app_id: String, bindings: Vec<GlobalShortcutBinding>) {
+    let data = {
+      let mut known = self.known.lock().await;
+      known.insert(app_id, bindings);
+      to_vec(&*known).unwrap()
+    };
+    if let Err(e) = self.write(data).await {
+      tracing::warn!("failed to write data: {}", e)
+    }
+  }
+
+  pub async fn set_trigger(&self, app_id: &str, shortcut_id: &str, trigger: Option<String>) -> bool {
+    let mut known = self.known.lock().await;
+    let Some(shortcut) = known
+      .get_mut(app_id)
+      .and_then(|s| s.iter_mut().find(|s| s.id == shortcut_id))
+    else {
+      return false;
+    };
+    shortcut.trigger = trigger;
+    let data = to_vec(&*known).unwrap();
+    drop(known);
+    if let Err(e) = self.write(data).await {
+      tracing::warn!("failed to write data: {}", e)
+    }
+    true
+  }
+
+  pub async fn apps(&self) -> Vec<(String, Vec<GlobalShortcutBinding>)> {
+    self
+      .known
+      .lock()
+      .await
+      .iter()
+      .map(|(id, s)| (id.clone(), s.clone()))
+      .collect()
+  }
+
+  async fn write(&self, data: Vec<u8>) -> Result<(), io::Error> {
+    if let Some(dir) = self.path.parent() {
+      fs::create_dir_all(dir).await?;
+    }
+
+    let tmp = self.path.with_extension("json.tmp");
+    fs::write(&tmp, data).await?;
+    fs::rename(&tmp, &self.path).await
   }
 }

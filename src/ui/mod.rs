@@ -5,7 +5,7 @@ mod settings;
 mod wayland;
 
 use std::{
-  collections::{BTreeMap, HashMap, VecDeque},
+  collections::{HashMap, VecDeque},
   sync::Arc,
   thread::Builder as ThreadBuilder,
 };
@@ -28,12 +28,12 @@ use sctk::reexports::{
 };
 use smol::{
   channel::{Receiver, Sender, unbounded},
-  lock::{Mutex, RwLock},
+  lock::RwLock,
 };
 use tracing::instrument;
 
 use crate::{
-  common::{GlobalShortcutBinding, GlobalShortcutsData, PopupData, PopupType, ScreencastData, ToUiMessage},
+  common::{GlobalShortcutsData, PopupData, PopupType, ScreencastData, ShortcutStore, ToUiMessage},
   ui::{
     global_shortcuts::{GlobalShortcuts as GlobalShortcutsContent, Message as GlobalShortcutsMessage},
     screencast::{Icon, Message as ScreencastMessage, Screencast, icon_tasks},
@@ -92,7 +92,7 @@ struct ActivePopup {
 
 struct Daemon {
   settings: Option<Settings>,
-  known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+  store: Arc<ShortcutStore>,
   rebind_tx: Sender<String>,
   active_popup: Option<ActivePopup>,
   queued_popups: VecDeque<PopupData>,
@@ -316,10 +316,11 @@ impl Daemon {
           exit_on_close_request: false,
           ..Default::default()
         });
+        let settings = Settings::new(window_id, self.store.clone(), self.rebind_tx.clone());
+        let load_task = settings.reload();
+        self.settings = settings.into();
 
-        self.settings = Settings::new(window_id, self.known.clone(), self.rebind_tx.clone()).into();
-
-        open_task.discard()
+        Task::batch([open_task.discard(), load_task.map(Message::Settings)])
       }
       Message::WaylandReady(conn, surface, parent, wid) => {
         if let Some(p) = self.active_popup.as_mut()
@@ -434,21 +435,17 @@ fn wayland_ready(open_task: Task<window::Id>, parent: Option<String>) -> Task<Me
   })
 }
 
-pub fn ui_main(
-  ui_rx: Receiver<ToUiMessage>,
-  known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
-  rebind_tx: Sender<String>,
-) -> iced::Result {
+pub fn ui_main(ui_rx: Receiver<ToUiMessage>, store: Arc<ShortcutStore>, rebind_tx: Sender<String>) -> iced::Result {
   tracing::info!("starting UI loop");
   daemon(
     move || {
       let ui_rx_clone = ui_rx.clone();
-      let known = known.clone();
+      let store = store.clone();
       let rebind_tx = rebind_tx.clone();
       (
         Daemon {
           settings: None,
-          known,
+          store,
           rebind_tx,
           active_popup: None,
           queued_popups: VecDeque::new(),
