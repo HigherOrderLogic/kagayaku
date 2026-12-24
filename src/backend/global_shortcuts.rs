@@ -1,7 +1,4 @@
-use std::{
-  collections::{BTreeMap, HashMap},
-  sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result as AnyResult;
 use ashpd::{
@@ -30,7 +27,10 @@ use zbus::{Connection, OwnedVariant, Variant};
 
 use crate::{
   backend::generated::org_gnome_shell::{AcceleratorActivatedStream, AcceleratorDeactivatedStream, ShellProxy},
-  common::{GlobalShortcutBinding, GlobalShortcutsData, GlobalShortcutsResponse, PopupData, PopupType, ToUiMessage},
+  common::{
+    GlobalShortcutBinding, GlobalShortcutsData, GlobalShortcutsResponse, PopupData, PopupType, ShortcutStore,
+    ToUiMessage,
+  },
 };
 
 #[derive(Clone)]
@@ -70,7 +70,7 @@ pub struct GlobalShortcutsBackend {
   ui_tx: Sender<ToUiMessage>,
   shell: ShellProxy<'static>,
   sessions: Arc<Mutex<HashMap<HandleToken, SessionState>>>,
-  known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+  store: Arc<ShortcutStore>,
   actions: Arc<Mutex<HashMap<u32, (HandleToken, String)>>>,
   emitter: Option<Arc<dyn GlobalShortcutsSignalEmitter>>,
   rebind_rx: Option<Receiver<String>>,
@@ -124,14 +124,14 @@ impl GlobalShortcutsBackend {
   pub async fn new(
     conn: &Connection,
     ui_tx: Sender<ToUiMessage>,
-    known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+    store: Arc<ShortcutStore>,
     rebind_rx: Receiver<String>,
   ) -> AnyResult<Self> {
     Ok(Self {
       ui_tx,
       shell: ShellProxy::new(conn).await?,
       sessions: Mutex::new(HashMap::new()).into(),
-      known,
+      store,
       actions: Mutex::new(HashMap::new()).into(),
       emitter: None,
       rebind_rx: Some(rebind_rx),
@@ -230,7 +230,7 @@ impl GlobalShortcutsImpl for GlobalShortcutsBackend {
       session.app_id.clone()
     };
     let saved = if let Some(id) = app_id.as_ref() {
-      self.known.lock().await.get(id).cloned().unwrap_or_default()
+      self.store.get(id).await
     } else {
       Vec::new()
     };
@@ -317,7 +317,7 @@ impl GlobalShortcutsImpl for GlobalShortcutsBackend {
       &self.shell,
       &self.sessions,
       &self.actions,
-      &self.known,
+      &self.store,
       self.emitter.as_deref(),
       &session_token,
       app_id,
@@ -378,11 +378,11 @@ impl GlobalShortcutsImpl for GlobalShortcutsBackend {
       let shell = self.shell.clone();
       let sessions = self.sessions.clone();
       let actions = self.actions.clone();
-      let known = self.known.clone();
+      let store = self.store.clone();
       let emitter = signal_emitter.clone();
       spawn(async move {
         while let Ok(app_id) = rx.recv().await {
-          let bindings = known.lock().await.get(&app_id).cloned().unwrap_or_default();
+          let bindings = store.get(&app_id).await;
           let sessions_ = sessions.lock().await;
           let tokens: Vec<_> = sessions_
             .iter()
@@ -395,7 +395,7 @@ impl GlobalShortcutsImpl for GlobalShortcutsBackend {
               &shell,
               &sessions,
               &actions,
-              &known,
+              &store,
               Some(emitter.as_ref()),
               &token,
               Some(app_id.clone()),
@@ -442,7 +442,7 @@ async fn apply_bindings(
   shell: &ShellProxy<'static>,
   sessions: &Mutex<HashMap<HandleToken, SessionState>>,
   actions: &Mutex<HashMap<u32, (HandleToken, String)>>,
-  known: &Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>,
+  store: &ShortcutStore,
   emitter: Option<&dyn GlobalShortcutsSignalEmitter>,
   session_token: &HandleToken,
   app_id: Option<String>,
@@ -515,7 +515,7 @@ async fn apply_bindings(
   }
 
   if let Some(id) = app_id {
-    known.lock().await.insert(id, applied);
+    store.set(id, applied).await;
   }
 
   if let Some(em) = emitter

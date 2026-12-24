@@ -3,7 +3,7 @@ pub mod global_shortcuts;
 pub mod window_tracker;
 
 use std::{
-  collections::{BTreeMap, HashMap},
+  collections::HashMap,
   fs::exists,
   io::ErrorKind as IoErrorKind,
   sync::{
@@ -59,8 +59,8 @@ use crate::{
     window_tracker::WindowStateTracker,
   },
   common::{
-    GlobalShortcutBinding, IpcMessage, PopupData, PopupType, ScreencastData, ScreencastResponse,
-    ScreencastStreamChoice, ToUiMessage, ipc_socket_path,
+    IpcMessage, PopupData, PopupType, ScreencastData, ScreencastResponse, ScreencastStreamChoice, ShortcutStore,
+    ToUiMessage, ipc_socket_path,
   },
 };
 
@@ -116,12 +116,12 @@ async fn handle_client(stream: UnixStream, tx: Sender<ToUiMessage>) -> AnyResult
 
 pub async fn backend_main(
   tx: Sender<ToUiMessage>,
-  known: Arc<Mutex<BTreeMap<String, Vec<GlobalShortcutBinding>>>>,
+  store: Arc<ShortcutStore>,
   rebind_rx: Receiver<String>,
 ) -> AnyResult<()> {
   let conn = Connection::session().await?;
   let screencast = ScreencastBackend::new(&conn, tx.clone()).await?;
-  let global_shortcuts = GlobalShortcutsBackend::new(&conn, tx.clone(), known, rebind_rx).await?;
+  let global_shortcuts = GlobalShortcutsBackend::new(&conn, tx.clone(), store, rebind_rx).await?;
 
   tracing::info!("starting backend loop");
 
