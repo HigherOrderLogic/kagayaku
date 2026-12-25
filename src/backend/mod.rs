@@ -1,9 +1,11 @@
 pub mod display_tracker;
+pub mod global_shortcuts;
 pub mod window_tracker;
 
 use std::{
   collections::HashMap,
-  future::pending,
+  fs::exists,
+  io::ErrorKind as IoErrorKind,
   sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
@@ -11,7 +13,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Error as AnyError};
+use anyhow::{Context, Error as AnyError, Result as AnyResult};
 use ashpd::{
   MaybeAppID, PortalError, WindowIdentifierType,
   backend::{
@@ -28,13 +30,16 @@ use ashpd::{
   },
 };
 use futures_util::{
-  StreamExt,
+  AsyncBufReadExt, AsyncReadExt, StreamExt,
+  io::BufReader,
   task::{FutureObj, Spawn, SpawnError},
 };
 use smol::{
-  channel::{Sender, unbounded},
+  channel::{Receiver, Sender, unbounded},
+  fs::{create_dir, remove_file},
   lock::Mutex,
-  spawn,
+  net::unix::{UnixListener, UnixStream},
+  spawn, unblock,
 };
 use tracing::instrument;
 use zbus::{
@@ -50,9 +55,13 @@ use crate::{
       org_gnome_mutter_screencast_session::SessionProxy,
       org_gnome_mutter_screencast_stream::{PipeWireStreamAddedStream, StreamProxy},
     },
+    global_shortcuts::GlobalShortcutsBackend,
     window_tracker::WindowStateTracker,
   },
-  common::{PopupData, ScreencastStreamChoice, ToBackendMessage, ToUiMessage},
+  common::{
+    IpcMessage, PopupData, PopupType, ScreencastData, ScreencastResponse, ScreencastStreamChoice, ShortcutStore,
+    ToUiMessage, ipc_socket_path,
+  },
 };
 
 mod generated {
@@ -71,21 +80,111 @@ impl Spawn for GlobalExecutorSpawner {
   }
 }
 
-pub async fn backend_main(tx: Sender<ToUiMessage>) -> Result<(), AnyError> {
+async fn handle_client(stream: UnixStream, tx: Sender<ToUiMessage>) -> AnyResult<()> {
+  let (r, _) = stream.split();
+  let mut reader = BufReader::new(r);
+
+  loop {
+    let mut buf = Vec::new();
+
+    match reader.read_until(b'\0', &mut buf).await {
+      Ok(n) => {
+        if n == 0 {
+          break;
+        }
+      }
+      Err(e) => {
+        if matches!(e.kind(), IoErrorKind::BrokenPipe) {
+          break;
+        } else {
+          return Err(e).context("failed to read message from client");
+        }
+      }
+    }
+
+    buf.pop();
+
+    if let Err(e) = serde_json::from_slice::<IpcMessage>(&buf) {
+      return Err(e).context("failed to deserialize message from client");
+    } else {
+      let _ = tx.try_send(ToUiMessage::OpenSettings);
+    }
+  }
+
+  Ok(())
+}
+
+pub async fn backend_main(
+  tx: Sender<ToUiMessage>,
+  store: Arc<ShortcutStore>,
+  rebind_rx: Receiver<String>,
+) -> AnyResult<()> {
+  let conn = Connection::session().await?;
+  let screencast = ScreencastBackend::new(&conn, tx.clone()).await?;
+  let global_shortcuts = GlobalShortcutsBackend::new(&conn, tx.clone(), store, rebind_rx).await?;
+
+  tracing::info!("starting backend loop");
+
+  spawn(async move {
+    if let Err(e) = ipc_server(tx).await {
+      tracing::error!("ipc server stopped: {}", e);
+    }
+  })
+  .detach();
+
   Builder::new("org.freedesktop.impl.portal.desktop.kagayaku")
     .context("failed to create builder")?
     .with_flags(
       RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE | RequestNameFlags::REPLACE_EXISTING,
     )
     .with_spawn(GlobalExecutorSpawner)
-    .screencast(ScreencastBackend::new(tx).await?)
-    .build()
+    .screencast(screencast)
+    .global_shortcuts(global_shortcuts)
+    .build_with_connection(conn)
     .await
-    .context("failed to build DBus backend")?;
+    .context("failed to build DBus backend")
+}
 
-  tracing::info!("starting backend loop");
+async fn ipc_server(tx: Sender<ToUiMessage>) -> AnyResult<()> {
+  let socket_path = ipc_socket_path();
+  let socket_path_clone = socket_path.to_path_buf();
 
-  pending().await
+  tracing::info!("starting ipc server at {:?}", socket_path);
+
+  if let Some(dir) = socket_path.parent()
+    && let Err(e) = create_dir(dir).await
+    && !matches!(e.kind(), IoErrorKind::AlreadyExists)
+  {
+    return Err(e).context("failed to create ipc socket directory");
+  }
+
+  if unblock(|| exists(socket_path_clone).is_ok_and(|e| e)).await
+    && let Err(e) = remove_file(&socket_path).await
+  {
+    tracing::warn!("failed to remove pre-existing socket file at {:?}: {}", socket_path, e);
+  }
+
+  let socket = UnixListener::bind(socket_path)?;
+
+  loop {
+    let (stream, addr) = match socket.accept().await {
+      Ok((s, a)) => (s, a),
+      Err(e) => {
+        tracing::warn!("error accepting new stream: {}", e);
+        continue;
+      }
+    };
+
+    tracing::info!("accepted new connection at {:?}", addr);
+
+    let tx_clone = tx.clone();
+    spawn(async move {
+      if let Err(e) = handle_client(stream, tx_clone).await {
+        tracing::warn!("error while handling client at {:?}: {}", addr, e);
+      }
+    })
+    .detach();
+  }
 }
 
 fn mutter_cursor_mode(cursor_mode: CursorMode) -> u32 {
@@ -264,6 +363,7 @@ pub enum ScreencastStream {
   },
 }
 
+// TODO: rename to `SessionState` in separate screencast module
 struct ScreencastSession {
   multiple: bool,
   cursor_mode: CursorMode,
@@ -299,16 +399,15 @@ pub struct ScreencastBackend {
 }
 
 impl ScreencastBackend {
-  pub async fn new(ui_tx: Sender<ToUiMessage>) -> Result<Self, AnyError> {
-    let connection = Connection::session().await?;
-    let display_state_tracker = Mutex::new(DisplayStateTracker::new(&connection).await?).into();
-    let window_state_tracker = Mutex::new(WindowStateTracker::new(&connection).await?).into();
+  pub async fn new(conn: &Connection, ui_tx: Sender<ToUiMessage>) -> Result<Self, AnyError> {
+    let display_state_tracker = Mutex::new(DisplayStateTracker::new(conn).await?).into();
+    let window_state_tracker = Mutex::new(WindowStateTracker::new(conn).await?).into();
     let sessions = Mutex::new(HashMap::new()).into();
-    let mutter_screencast_proxy = ScreenCastProxy::new(&connection).await?;
+    let mutter_screencast_proxy = ScreenCastProxy::new(conn).await?;
 
     Ok(Self {
       ui_tx,
-      connection,
+      connection: conn.clone(),
       display_state_tracker,
       window_state_tracker,
       sessions,
@@ -479,20 +578,24 @@ impl ScreencastImpl for ScreencastBackend {
 
       let popup_data = PopupData {
         session_token: session_token.clone(),
-        app_id: client_app_id.map(|i| i.to_string()),
-        parent_window: window_identifier.and_then(|ty| {
-          if let WindowIdentifierType::Wayland(id) = ty {
-            Some(id)
-          } else {
-            None
-          }
-        }),
-        backend_tx: tx,
-        multiple,
-        source_type,
-        persist_mode,
-        monitors,
-        windows,
+        popup_type: PopupType::Screencast(
+          ScreencastData {
+            app_id: client_app_id.map(|i| i.to_string()),
+            backend_tx: tx,
+            multiple,
+            source_type,
+            persist_mode,
+            monitors,
+            windows,
+          },
+          window_identifier.and_then(|ty| {
+            if let WindowIdentifierType::Wayland(id) = ty {
+              Some(id)
+            } else {
+              None
+            }
+          }),
+        ),
       };
 
       if let Err(e) = self.ui_tx.send(ToUiMessage::NewPopup(popup_data)).await {
@@ -502,8 +605,8 @@ impl ScreencastImpl for ScreencastBackend {
       let backend_msg = rx.recv().await;
 
       match backend_msg {
-        Ok(s) => match s {
-          ToBackendMessage::Success((b, v)) => {
+        Ok(r) => match r {
+          ScreencastResponse::Success((b, v)) => {
             tracing::info!(selected_sources = v.len(), "ui accepted screencast");
             let mut res = Vec::new();
             for choice in v {
@@ -531,7 +634,7 @@ impl ScreencastImpl for ScreencastBackend {
             }
             (b, res)
           }
-          ToBackendMessage::Cancel => {
+          ScreencastResponse::Cancel => {
             tracing::info!("ui cancelled screencast");
             return Err(PortalError::Cancelled("user cancelled".into()));
           }

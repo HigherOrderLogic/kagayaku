@@ -1,14 +1,9 @@
-mod backend;
-mod common;
-mod ui;
-
-use std::{io::stderr, thread::Builder as ThreadBuilder};
+use std::{io::stderr, sync::Arc, thread::Builder as ThreadBuilder};
 
 use anyhow::{Context, Error as AnyError};
+use kagayaku::{backend::backend_main, common::ShortcutStore, ui::ui_main};
 use smol::{block_on, channel::unbounded};
 use tracing_subscriber::{EnvFilter, Registry, fmt, layer::SubscriberExt, util::SubscriberInitExt};
-
-use crate::{backend::backend_main, ui::ui_main};
 
 fn main() -> Result<(), AnyError> {
   Registry::default()
@@ -19,15 +14,18 @@ fn main() -> Result<(), AnyError> {
     .init();
 
   let (tx, rx) = unbounded();
+  let (rebind_tx, rebind_rx) = unbounded();
+  let store = Arc::new(ShortcutStore::load());
+  let backend_store = Arc::clone(&store);
 
   ThreadBuilder::new()
     .name("backend".into())
     .spawn(move || {
-      if let Err(e) = block_on(backend_main(tx)) {
+      if let Err(e) = block_on(backend_main(tx, backend_store, rebind_rx)) {
         tracing::error!("main function returns error: {}", e);
       }
     })
     .context("failed to spawn backend thread")?;
 
-  ui_main(rx).context("ui event loop returns error")
+  ui_main(rx, store, rebind_tx).context("ui event loop returns error")
 }
