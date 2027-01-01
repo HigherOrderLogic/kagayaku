@@ -33,9 +33,10 @@ use iced::{
   },
 };
 use iced_palace::widget::ellipsized_text;
+use lru::LruCache;
 use smol::{
   fs::{OpenOptions, metadata},
-  lock::RwLock,
+  lock::Mutex,
   unblock,
 };
 
@@ -511,7 +512,7 @@ where
 
 pub fn icon_tasks(
   windows: &HashMap<u64, Window>,
-  icons_cache: Arc<RwLock<HashMap<String, Option<Icon>>>>,
+  icons_cache: Arc<Mutex<LruCache<String, Option<Icon>>>>,
 ) -> Vec<Task<Message>> {
   windows
     .iter()
@@ -519,7 +520,8 @@ pub fn icon_tasks(
       let icons_cache_clone = icons_cache.clone();
       let app_id = w.app_id.clone();
       Task::future(async move {
-        let icon = if let Some(i) = icons_cache_clone.read().await.get(&app_id) {
+        let mut icons_cache_guard = icons_cache_clone.lock().await;
+        let icon = if let Some(i) = icons_cache_guard.get(&app_id) {
           i.clone()
         } else {
           let icon = if let Some(n) = get_app_icon_name(&app_id).await {
@@ -528,7 +530,7 @@ pub fn icon_tasks(
             IMAGE_MISSING_ICON.clone()
           };
 
-          icons_cache_clone.write().await.insert(app_id, icon.clone());
+          icons_cache_guard.put(app_id, icon.clone());
           icon
         };
 

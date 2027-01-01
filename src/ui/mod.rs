@@ -1,11 +1,7 @@
 mod screencast;
 mod wayland;
 
-use std::{
-  collections::{HashMap, VecDeque},
-  sync::Arc,
-  thread::Builder as ThreadBuilder,
-};
+use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc, thread::Builder as ThreadBuilder};
 
 use ashpd::desktop::HandleToken;
 use futures_util::SinkExt;
@@ -15,6 +11,7 @@ use iced::{
   widget::space,
   window::{self, Level, close_requests, settings::PlatformSpecific},
 };
+use lru::LruCache;
 use sctk::reexports::{
   calloop::channel::{Sender as CalloopSender, channel as calloop_channel},
   client::{
@@ -25,7 +22,7 @@ use sctk::reexports::{
 };
 use smol::{
   channel::{Receiver, Sender, unbounded},
-  lock::RwLock,
+  lock::Mutex,
 };
 use tracing::instrument;
 
@@ -76,7 +73,7 @@ struct ActivePopup {
 struct Daemon {
   active_popup: Option<ActivePopup>,
   queued_popups: VecDeque<PopupData>,
-  icons_cache: Arc<RwLock<HashMap<String, Option<Icon>>>>,
+  icons_cache: Arc<Mutex<LruCache<String, Option<Icon>>>>,
 }
 
 impl Daemon {
@@ -317,7 +314,7 @@ pub fn ui_main(ui_rx: Receiver<ToUiMessage>) -> iced::Result {
         Daemon {
           active_popup: None,
           queued_popups: VecDeque::new(),
-          icons_cache: RwLock::new(HashMap::new()).into(),
+          icons_cache: Mutex::new(LruCache::new(NonZeroUsize::new(250).unwrap())).into(),
         },
         Task::stream(stream::channel(10, async move |mut out| {
           loop {
